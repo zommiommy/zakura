@@ -17,7 +17,7 @@ use tower_batch_control::{Batch, BatchControl, RequestWeight};
 use tower_fallback::Fallback;
 
 use sapling_crypto::{bundle::Authorized, BatchValidator, Bundle};
-use zakura_chain::transaction::{ParseDigest, SigHash};
+use zakura_chain::transaction::{ParseDigest, SaplingBundleParse, SigHash};
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::value::ZatBalance;
 
@@ -64,17 +64,18 @@ pub struct Item {
 }
 
 impl Item {
-    /// Creates a new [`Item`] from a Sapling bundle, its parse digest, and the sighash.
+    /// Creates a new [`Item`] from a parsed Sapling bundle and the sighash.
     ///
-    /// `bundle` and `parse_digest` must come from the *same* parse — take them together from
-    /// [`SigHasher::sapling_bundle_and_parse_digest`], which is what makes that structural.
+    /// Taking a [`SaplingBundleParse`] rather than a bundle and a digest separately is what makes
+    /// the same-parse pairing structural: only
+    /// [`SigHasher::sapling_bundle_and_parse_digest`] can build one, so this cannot be handed a
+    /// bundle and a digest from different transactions. See [`SaplingBundleParse`] for why that
+    /// mismatch would be a consensus failure.
     ///
     /// [`SigHasher::sapling_bundle_and_parse_digest`]: zakura_chain::transaction::SigHasher::sapling_bundle_and_parse_digest
-    pub fn new(
-        bundle: Bundle<Authorized, ZatBalance>,
-        parse_digest: ParseDigest,
-        sighash: SigHash,
-    ) -> Self {
+    pub fn new(bundle_parse: SaplingBundleParse, sighash: SigHash) -> Self {
+        let (bundle, parse_digest) = bundle_parse.into_parts();
+
         Self {
             bundle,
             sighash,

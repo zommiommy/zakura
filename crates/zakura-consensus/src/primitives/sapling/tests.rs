@@ -94,11 +94,10 @@ fn sapling_transactions() -> Vec<Transaction> {
 fn item(tx: &Transaction, nu: NetworkUpgrade) -> Option<Item> {
     let all_previous_outputs: Arc<Vec<transparent::Output>> = Arc::new(Vec::new());
     let sighasher = tx.sighasher(nu, all_previous_outputs).ok()?;
-    let (bundle, parse_digest) = sighasher.sapling_bundle_and_parse_digest()?;
+    let bundle_parse = sighasher.sapling_bundle_and_parse_digest()?;
 
     Some(Item::new(
-        bundle,
-        parse_digest,
+        bundle_parse,
         sighasher.sighash(HashType::ALL, None),
     ))
 }
@@ -136,11 +135,11 @@ fn cache_key_changes_with_the_sighash() {
 
     let mut tweaked_sighash = original.sighash;
     tweaked_sighash.0[0] ^= 1;
-    let tweaked = Item::new(
-        original.bundle.clone(),
-        original.parse_digest,
-        tweaked_sighash,
-    );
+    let tweaked = Item {
+        bundle: original.bundle.clone(),
+        sighash: tweaked_sighash,
+        parse_digest: original.parse_digest,
+    };
 
     assert_ne!(
         original.cache_key(),

@@ -11,7 +11,9 @@ use crate::{
     amount::{Amount, NonNegative},
     parameters::NetworkUpgrade,
     serialization::ZcashSerialize,
-    transaction::{AuthDigest, Hash, HashType, ParseDigest, SigHash, Transaction},
+    transaction::{
+        AuthDigest, Hash, HashType, ParseDigest, SaplingBundleParse, SigHash, Transaction,
+    },
     transparent::{self, Script},
     Error,
 };
@@ -217,10 +219,10 @@ pub(crate) struct PrecomputedTxData {
     /// A digest of the input `librustzcash` parsed to produce [`Self::tx_data`], present only
     /// when that produced a Sapling bundle.
     ///
-    /// Computed here, next to the parse it describes, so that a caller cannot pair a bundle
-    /// with a digest of some other transaction — see
-    /// [`Self::sapling_bundle_and_parse_digest`]. Skipped when there is no Sapling bundle, so
-    /// transparent and Orchard-only transactions do not pay for a hash nothing will read.
+    /// Computed here, next to the parse it describes, so that a caller cannot pair a bundle with
+    /// another transaction's digest — see [`Self::sapling_bundle_and_parse_digest`]. Skipped when
+    /// there is no Sapling bundle, so transparent and Orchard-only transactions do not pay for a
+    /// hash nothing reads.
     sapling_parse_digest: Option<ParseDigest>,
 }
 
@@ -320,10 +322,9 @@ impl PrecomputedTxData {
     /// Returns the Sapling bundle in `tx_data`, together with the digest of the input it was
     /// parsed from.
     ///
-    /// The two are returned as a pair on purpose: a cache key built from the digest is only
-    /// sound for the bundle that *this* parse produced, and pairing them here removes any way
-    /// for a caller to combine one transaction's bundle with another's digest. See
-    /// [`ParseDigest`].
+    /// This is the only constructor of a [`SaplingBundleParse`], which is what stops a caller
+    /// pairing one transaction's bundle with another's digest. See that type for why such a
+    /// pairing would be a consensus failure.
     ///
     /// # Panics
     ///
@@ -332,19 +333,14 @@ impl PrecomputedTxData {
     /// the caller reads `None` as "there is no Sapling bundle to verify", so degrading here
     /// would skip Sapling verification entirely.
     #[allow(clippy::unwrap_in_result)]
-    pub fn sapling_bundle_and_parse_digest(
-        &self,
-    ) -> Option<(
-        sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>,
-        ParseDigest,
-    )> {
+    pub fn sapling_bundle_and_parse_digest(&self) -> Option<SaplingBundleParse> {
         let bundle = self.tx_data.sapling_bundle().cloned()?;
 
         let digest = self.sapling_parse_digest.expect(
             "a Sapling parse digest is computed whenever the parse produced a Sapling bundle",
         );
 
-        Some((bundle, digest))
+        Some(SaplingBundleParse::new(bundle, digest))
     }
 }
 

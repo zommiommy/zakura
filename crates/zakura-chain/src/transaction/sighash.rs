@@ -7,7 +7,7 @@ use std::sync::Arc;
 use zcash_protocol::value::ZatBalance;
 use zcash_transparent::sighash::SighashType;
 
-use super::{zip244::Zip244SighashCache, ParseDigest, Transaction};
+use super::{zip244::Zip244SighashCache, SaplingBundleParse, Transaction};
 
 use crate::parameters::NetworkUpgrade;
 use crate::{transparent, Error};
@@ -313,12 +313,7 @@ impl SigHasher {
     /// of the input it was parsed from.
     ///
     /// See [`PrecomputedTxData::sapling_bundle_and_parse_digest`].
-    pub fn sapling_bundle_and_parse_digest(
-        &self,
-    ) -> Option<(
-        sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>,
-        ParseDigest,
-    )> {
+    pub fn sapling_bundle_and_parse_digest(&self) -> Option<SaplingBundleParse> {
         self.precomputed_tx_data.sapling_bundle_and_parse_digest()
     }
 }

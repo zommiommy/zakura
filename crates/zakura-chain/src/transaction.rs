@@ -36,7 +36,7 @@ pub use sighash::{HashType, SigHash, SigHasher};
 pub use unmined::{
     zip317, UnminedTx, UnminedTxId, VerifiedUnminedTx, MEMPOOL_TRANSACTION_COST_THRESHOLD,
 };
-use zcash_protocol::consensus;
+use zcash_protocol::{consensus, value::ZatBalance};
 
 use crate::parameters::TX_V6_VERSION_GROUP_ID;
 use crate::{
@@ -104,20 +104,17 @@ impl ParseInput {
 ///
 /// # Correctness
 ///
-/// [`Transaction::to_librustzcash`] is
-/// `zcash_primitives::transaction::Transaction::read(&self.zcash_serialize_to_vec()?, branch_id)`,
-/// and it is the only route from a [`Transaction`] to the `sapling_crypto`, `orchard` and
-/// Ironwood bundles the consensus verifiers see. Every one of those bundles is therefore a pure
-/// function of *(these bytes, this branch id)*, so this digest determines them **by
-/// construction** — without anyone having to enumerate a bundle's fields and get the enumeration
-/// right.
+/// [`Transaction::to_librustzcash`] is the only route from a [`Transaction`] to the
+/// `sapling_crypto`, `orchard` and Ironwood bundles the consensus verifiers see, and it is
+/// `Transaction::read(&self.zcash_serialize_to_vec()?, branch_id)`. Every such bundle is
+/// therefore a pure function of *(these bytes, this branch id)*, which this digest covers. It
+/// determines them by construction, so nobody has to enumerate a bundle's fields correctly.
 ///
-/// That is what makes it safe to use as part of a verification cache key. Callers must still
-/// commit to any input the bundle alone does not determine: the shielded sighash, for instance,
-/// depends on the spent transparent outputs, which are not in these bytes.
+/// That is what makes it safe in a verification cache key. Callers must still commit to any
+/// input the bundle alone does not determine: the shielded sighash, for one, depends on the
+/// spent transparent outputs, which are not in these bytes.
 ///
-/// A change that constructs a bundle by some path other than [`Transaction::to_librustzcash`]
-/// breaks this argument.
+/// Constructing a bundle by any other path breaks this argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParseDigest([u8; 32]);
 
@@ -125,6 +122,57 @@ impl ParseDigest {
     /// Returns the digest bytes.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+}
+
+/// A Sapling bundle paired with the [`ParseDigest`] of the input it was parsed from.
+///
+/// A cache key built from a parse digest is sound only for the bundle that parse produced. This
+/// type makes the pairing structural rather than documented: its fields are private, and only
+/// [`PrecomputedTxData::sapling_bundle_and_parse_digest`] builds one.
+///
+/// A mismatch would be a consensus failure, not a stale entry. Corrupting a V5 Sapling spend
+/// proof changes the transaction bytes, and so the digest, but not the shielded sighash. Pairing
+/// a valid bundle with a corrupted transaction's digest would write an `Ok` entry under the
+/// corrupted transaction's key, and the node would then accept that invalid proof when the block
+/// carrying it arrived.
+///
+/// [`PrecomputedTxData::sapling_bundle_and_parse_digest`]: crate::primitives::zcash_primitives::PrecomputedTxData::sapling_bundle_and_parse_digest
+#[derive(Clone, Debug)]
+pub struct SaplingBundleParse {
+    /// The bundle `librustzcash` produced from the parse.
+    bundle: sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>,
+
+    /// The digest of the input that parse read.
+    parse_digest: ParseDigest,
+}
+
+impl SaplingBundleParse {
+    /// Pairs a bundle with the digest of the input it was parsed from.
+    ///
+    /// Crate-private on purpose: callers outside `zakura-chain` must not be able to choose the
+    /// pairing.
+    pub(crate) fn new(
+        bundle: sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>,
+        parse_digest: ParseDigest,
+    ) -> Self {
+        Self {
+            bundle,
+            parse_digest,
+        }
+    }
+
+    /// Splits this into its bundle and digest, which are from the same parse.
+    ///
+    /// Splitting is safe because it is one-way: there is no public route back to a
+    /// [`SaplingBundleParse`], so the parts cannot be recombined into a mismatched pair.
+    pub fn into_parts(
+        self,
+    ) -> (
+        sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>,
+        ParseDigest,
+    ) {
+        (self.bundle, self.parse_digest)
     }
 }
 
