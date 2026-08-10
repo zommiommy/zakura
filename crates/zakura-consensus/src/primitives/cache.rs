@@ -222,7 +222,9 @@ impl<S> Cached<S> {
 
 impl<S, I> Service<I> for Cached<S>
 where
-    I: CachedItem,
+    // `Send + 'static` because a miss moves the item into the boxed future that awaits inner
+    // readiness — see `poll_ready`.
+    I: CachedItem + Send + 'static,
     S: Service<I, Response = (), Error = BoxError> + Clone + Send + 'static,
     S::Future: Send + 'static,
 {
