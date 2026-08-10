@@ -494,66 +494,77 @@ fn cache_key_distinguishes_v4_and_v5_carrying_the_same_bundle() {
 /// The corruption keeps the proof well-formed, so it passes `check_bundle`'s synchronous checks
 /// and can only be caught by the batch validation the cache would have skipped.
 ///
+/// Runs on the shared runtime because it drives the global [`VERIFIER`], so it can be the test
+/// that first forces it and spawns its `Batch` worker. A per-test runtime takes that worker down
+/// when the test ends, and every later test reaching the same global then sees the cancelled
+/// worker as a verification error rather than a verdict.
+///
 /// [`VERIFIER`]: super::VERIFIER
-#[tokio::test(flavor = "multi_thread")]
-async fn cached_verifier_still_rejects_a_corrupted_proof_after_verifying_a_valid_one() {
+#[test]
+fn cached_verifier_still_rejects_a_corrupted_proof_after_verifying_a_valid_one() {
     use zakura_chain::{sapling::TransferData, serialization::AtLeastOne};
 
     use crate::error::TransactionError;
 
     let _init_guard = zakura_test::init();
 
-    let (nu, valid) = mined_sapling_transactions()
-        .into_iter()
-        .find(|(_, tx)| tx.sapling_spends_per_anchor().next().is_some())
-        .expect("mainnet test blocks must contain a Sapling transaction with spends");
+    zakura_test::MULTI_THREADED_RUNTIME.block_on(async {
+        let (nu, valid) = mined_sapling_transactions()
+            .into_iter()
+            .find(|(_, tx)| tx.sapling_spends_per_anchor().next().is_some())
+            .expect("mainnet test blocks must contain a Sapling transaction with spends");
 
-    let mut corrupted = valid.clone();
-    let Transaction::V4 {
-        sapling_shielded_data: Some(shielded_data),
-        ..
-    } = &mut corrupted
-    else {
-        panic!("this test fixture is a V4 transaction")
-    };
-    let TransferData::SpendsAndMaybeOutputs { spends, .. } = &mut shielded_data.transfers else {
-        panic!("the fixture was selected for having spends")
-    };
-    let mut spends_vec = spends.as_slice().to_vec();
-    // A Groth16 proof is two 48-byte compressed G1 elements around a 96-byte compressed G2
-    // element. Swapping the G1 elements keeps the proof well-formed but invalid, so it fails
-    // batch validation rather than the synchronous well-formedness checks.
-    let (first, rest) = spends_vec[0].zkproof.0.split_at_mut(48);
-    first.swap_with_slice(&mut rest[96..144]);
-    *spends = AtLeastOne::from_vec(spends_vec).expect("replacing a proof keeps at least one spend");
+        let mut corrupted = valid.clone();
+        let Transaction::V4 {
+            sapling_shielded_data: Some(shielded_data),
+            ..
+        } = &mut corrupted
+        else {
+            panic!("this test fixture is a V4 transaction")
+        };
+        let TransferData::SpendsAndMaybeOutputs { spends, .. } = &mut shielded_data.transfers
+        else {
+            panic!("the fixture was selected for having spends")
+        };
+        let mut spends_vec = spends.as_slice().to_vec();
+        // A Groth16 proof is two 48-byte compressed G1 elements around a 96-byte compressed G2
+        // element. Swapping the G1 elements keeps the proof well-formed but invalid, so it fails
+        // batch validation rather than the synchronous well-formedness checks.
+        let (first, rest) = spends_vec[0].zkproof.0.split_at_mut(48);
+        first.swap_with_slice(&mut rest[96..144]);
+        *spends =
+            AtLeastOne::from_vec(spends_vec).expect("replacing a proof keeps at least one spend");
 
-    let valid_item = item(&valid, nu).expect("the transaction has a bundle");
-    let corrupted_item = item(&corrupted, nu).expect("the transaction has a bundle");
-    assert_ne!(
-        valid_item.cache_key(),
-        corrupted_item.cache_key(),
-        "the corrupted proof must key differently, or the cache would return the remembered Ok"
-    );
+        let valid_item = item(&valid, nu).expect("the transaction has a bundle");
+        let corrupted_item = item(&corrupted, nu).expect("the transaction has a bundle");
+        assert_ne!(
+            valid_item.cache_key(),
+            corrupted_item.cache_key(),
+            "the corrupted proof must key differently, or the cache would return the remembered Ok"
+        );
 
-    super::VERIFIER
-        .clone()
-        .oneshot(valid_item)
-        .await
-        .expect("a real mainnet Sapling bundle must verify");
+        super::VERIFIER
+            .clone()
+            .oneshot(valid_item)
+            .await
+            .expect("a real mainnet Sapling bundle must verify");
 
-    let error = super::VERIFIER
-        .clone()
-        .oneshot(corrupted_item)
-        .await
-        .expect_err("a corrupted Sapling proof must be rejected even after a valid one verified");
+        let error = super::VERIFIER
+            .clone()
+            .oneshot(corrupted_item)
+            .await
+            .expect_err(
+                "a corrupted Sapling proof must be rejected even after a valid one verified",
+            );
 
-    let error = error
-        .downcast::<TransactionError>()
-        .expect("the verifier reports a typed transaction error");
-    assert!(
-        matches!(*error, TransactionError::SaplingVerificationFailed),
-        "expected SaplingVerificationFailed, got: {error:?}"
-    );
+        let error = error
+            .downcast::<TransactionError>()
+            .expect("the verifier reports a typed transaction error");
+        assert!(
+            matches!(*error, TransactionError::SaplingVerificationFailed),
+            "expected SaplingVerificationFailed, got: {error:?}"
+        );
+    });
 }
 
 /// An inner service whose readiness always fails, standing in for a dead batch worker.
