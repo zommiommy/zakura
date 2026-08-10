@@ -1,7 +1,9 @@
-//! A bounded cache of Halo2 Orchard Action proofs that have already verified.
+//! A bounded cache of shielded bundle verifications that have already succeeded.
 //!
-//! Zakura verifies an Orchard proof when its transaction arrives over mempool gossip, and again
-//! when the transaction arrives in a block. This service skips the second verification.
+//! Zakura verifies a transaction's shielded proofs and signatures when the transaction arrives
+//! over mempool gossip, and again when it arrives in a block. This service skips the second
+//! verification. The Halo2 Orchard/Ironwood verifiers ([`super::halo2`]) and the Sapling verifier
+//! ([`super::sapling`]) both use it.
 //!
 //! # Why this is not the mempool bypass
 //!
@@ -11,8 +13,14 @@
 //!
 //! This cache holds `verify(bundle, sighash, vk)`, a pure function of its key. A hit still runs
 //! the whole transaction verifier against the block's height, time and spent outputs, and skips
-//! only the proof check. [`Item::cache_key`] commits to `bundle` and `sighash`; each Orchard
-//! circuit era has its own cache, which commits to `vk` (see [`super::verifier_for`]).
+//! only the proof check. Each [`CachedItem`] commits to its own inputs:
+//!
+//!   * [`halo2::Item`](super::halo2::Item) hashes the bundle's consensus encoding, and gets its
+//!     verifying key structurally — each Orchard circuit era has its own cache (see
+//!     [`super::halo2::verifier_for`]).
+//!   * [`sapling::Item`](super::sapling::Item) has no such encoder, so it commits to the
+//!     transaction bytes the bundle was parsed from. See
+//!     [`sapling::Item::cache_key`](super::sapling::Item) for why that is the stronger argument.
 //!
 //! Only `Ok` results are cached. A batch error is not per-item evidence, because
 //! [`Fallback`](tower_fallback::Fallback) re-verifies failures singly, and it may not be a verdict
@@ -30,7 +38,32 @@ use tower::{Service, ServiceExt};
 
 use crate::BoxError;
 
-use super::{CacheKey, Item};
+/// The number of verified-bundle keys retained per cache.
+///
+/// Sized to hold several blocks of history plus a full mempool, so that a transaction gossiped
+/// well before the block that mines it is still remembered. At 32-byte keys this is on the order
+/// of a megabyte per cache.
+pub const CACHE_CAPACITY: usize = 20_000;
+
+/// A key that determines every input to one item's verification.
+///
+/// See [`CachedItem::cache_key`] for why completeness matters.
+pub type CacheKey = [u8; 32];
+
+/// An item whose verification result can be cached.
+///
+/// # Correctness
+///
+/// [`Self::cache_key`] must commit to *every* input the wrapped verifier reads. A key that omits
+/// an input lets one item's `Ok` be reused for a different computation, which is a consensus
+/// failure — see the module docs. Deriving a key from things that "obviously" determine the
+/// bundle is how this goes wrong: the txid does not commit to authorizing data at all under
+/// ZIP 244 (that was CVE-2026-34377), and even `(auth digest, sighash)` is incomplete, because
+/// the Orchard and Ironwood bundles of one v6 transaction share both.
+pub trait CachedItem {
+    /// Returns a key that determines every input to this item's verification.
+    fn cache_key(&self) -> CacheKey;
+}
 
 /// A bounded set of keys for items that have already verified successfully.
 ///
@@ -47,15 +80,20 @@ struct VerifiedProofs {
 
     /// The maximum number of keys to retain.
     capacity: usize,
+
+    /// The `verifier` metrics label for this cache, matching the label the same verifier's batch
+    /// metrics use, so the two can be joined.
+    verifier: &'static str,
 }
 
 impl VerifiedProofs {
     /// Creates an empty cache that retains at most `capacity` keys.
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, verifier: &'static str) -> Self {
         Self {
             keys: HashSet::with_capacity(capacity),
             insertion_order: VecDeque::with_capacity(capacity),
             capacity,
+            verifier,
         }
     }
 
@@ -73,7 +111,8 @@ impl VerifiedProofs {
         }
 
         self.insertion_order.push_back(key);
-        metrics::counter!("zakura.consensus.halo2.cache.insert").increment(1);
+        metrics::counter!("zakura.consensus.cache.insert", "verifier" => self.verifier)
+            .increment(1);
 
         while self.insertion_order.len() > self.capacity {
             let evicted = self
@@ -81,27 +120,32 @@ impl VerifiedProofs {
                 .pop_front()
                 .expect("queue is longer than the capacity, which is at least one");
             self.keys.remove(&evicted);
-            metrics::counter!("zakura.consensus.halo2.cache.evict").increment(1);
+            metrics::counter!("zakura.consensus.cache.evict", "verifier" => self.verifier)
+                .increment(1);
         }
 
         // Cast is safe: the length is bounded by `capacity`, far below f64's exact integer range.
-        metrics::gauge!("zakura.consensus.halo2.cache.size").set(self.keys.len() as f64);
+        metrics::gauge!("zakura.consensus.cache.size", "verifier" => self.verifier)
+            .set(self.keys.len() as f64);
     }
 }
 
-/// A service that skips inner verification for items whose proof has already verified.
+/// A service that skips inner verification for items that have already verified.
 ///
-/// This wraps one Orchard circuit era's batch-and-fallback stack. The cache is shared between
-/// clones, so every handle to a global verifier sees the same set of verified proofs.
+/// This wraps one verifier's batch-and-fallback stack. The cache is shared between clones, so
+/// every handle to a global verifier sees the same set of verified bundles.
 ///
 /// This type is public only because it appears in existing public verifier signatures. The
-/// private `cache` module does not re-export it, and its constructor and accessors are private.
+/// private `cache` module is not re-exported, and its constructor and accessors are private.
 pub struct Cached<S> {
     /// The verification service to consult on a miss.
     inner: S,
 
-    /// The keys of items that have already verified under this era's key.
+    /// The keys of items that have already verified under this cache's key construction.
     verified: Arc<Mutex<VerifiedProofs>>,
+
+    /// The `verifier` metrics label for this cache.
+    verifier: &'static str,
 
     /// The keys of the items that reached the inner service, in call order.
     ///
@@ -115,6 +159,7 @@ impl<S: Clone> Clone for Cached<S> {
         Self {
             inner: self.inner.clone(),
             verified: self.verified.clone(),
+            verifier: self.verifier,
             #[cfg(test)]
             inner_calls: self.inner_calls.clone(),
         }
@@ -122,11 +167,13 @@ impl<S: Clone> Clone for Cached<S> {
 }
 
 impl<S> Cached<S> {
-    /// Wraps `inner` in a cache that retains at most `capacity` verified-proof keys.
-    pub(super) fn new(inner: S, capacity: usize) -> Self {
+    /// Wraps `inner` in a cache that retains at most `capacity` verified-bundle keys, reporting
+    /// metrics under the `verifier` label.
+    pub(super) fn new(inner: S, capacity: usize, verifier: &'static str) -> Self {
         Self {
             inner,
-            verified: Arc::new(Mutex::new(VerifiedProofs::new(capacity))),
+            verified: Arc::new(Mutex::new(VerifiedProofs::new(capacity, verifier))),
+            verifier,
             #[cfg(test)]
             inner_calls: Arc::new(Mutex::new(Vec::new())),
         }
@@ -146,7 +193,7 @@ impl<S> Cached<S> {
     /// Readiness failures are not counted: an item that never reached the inner service was never
     /// verified by it.
     #[cfg(test)]
-    pub(super) fn inner_calls_for(&self, item: &Item) -> usize {
+    pub(super) fn inner_calls_for<I: CachedItem>(&self, item: &I) -> usize {
         let key = item.cache_key();
 
         self.inner_calls
@@ -167,14 +214,16 @@ impl<S> Cached<S> {
         Cached {
             inner,
             verified: self.verified.clone(),
+            verifier: self.verifier,
             inner_calls: self.inner_calls.clone(),
         }
     }
 }
 
-impl<S> Service<Item> for Cached<S>
+impl<S, I> Service<I> for Cached<S>
 where
-    S: Service<Item, Response = (), Error = BoxError> + Clone + Send + 'static,
+    I: CachedItem,
+    S: Service<I, Response = (), Error = BoxError> + Clone + Send + 'static,
     S::Future: Send + 'static,
 {
     type Response = ();
@@ -200,7 +249,7 @@ where
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, item: Item) -> Self::Future {
+    fn call(&mut self, item: I) -> Self::Future {
         // Derived once here, outside `Fallback`, which clones every request eagerly.
         let key = item.cache_key();
 
@@ -210,11 +259,12 @@ where
             .expect("verified proof cache mutex should not be poisoned")
             .contains(&key)
         {
-            metrics::counter!("zakura.consensus.halo2.cache.hit").increment(1);
+            metrics::counter!("zakura.consensus.cache.hit", "verifier" => self.verifier)
+                .increment(1);
             return future::ready(Ok(())).boxed();
         }
 
-        metrics::counter!("zakura.consensus.halo2.cache.miss").increment(1);
+        metrics::counter!("zakura.consensus.cache.miss", "verifier" => self.verifier).increment(1);
 
         let verified = self.verified.clone();
         let mut inner = self.inner.clone();

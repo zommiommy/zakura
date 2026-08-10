@@ -41,9 +41,10 @@ use zcash_protocol::value::ZatBalance;
 use crate::{error::TransactionError, BoxError};
 
 use super::{
-    bundle_version_discriminant, lazy_verifier_for, BatchFallbackService, CacheKey, Cached, Item,
-    ItemVerifyingKey, OrchardFallback, Verifier, VERIFIER_NU6_2, VERIFIER_NU6_3_ONWARD,
-    VERIFIER_PRE_NU6_2, VERIFYING_KEY_NU6_2, VERIFYING_KEY_NU6_3_ONWARD, VERIFYING_KEY_PRE_NU6_2,
+    bundle_version_discriminant, lazy_verifier_for, BatchFallbackService, CacheKey, Cached,
+    CachedItem, Item, ItemVerifyingKey, OrchardFallback, Verifier, VERIFIER_NU6_2,
+    VERIFIER_NU6_3_ONWARD, VERIFIER_PRE_NU6_2, VERIFYING_KEY_NU6_2, VERIFYING_KEY_NU6_3_ONWARD,
+    VERIFYING_KEY_PRE_NU6_2,
 };
 
 const EXPLICIT_FLUSH_TEST_MAX_BATCH_WEIGHT: usize = 10_000;
@@ -570,7 +571,7 @@ impl Service<Item> for CountingVerifier {
 async fn cache_skips_the_inner_service_for_an_already_verified_item() {
     let (bundle, sighash) = pre_nu6_2_bundle_and_sighash();
     let inner = CountingVerifier::new(true);
-    let mut verifier = Cached::new(inner.clone(), 8);
+    let mut verifier = Cached::new(inner.clone(), 8, "halo2_test");
 
     for _ in 0..3 {
         verifier
@@ -596,7 +597,7 @@ async fn cache_does_not_reuse_a_result_across_items() {
     other_sighash.0[0] ^= 1;
 
     let inner = CountingVerifier::new(true);
-    let mut verifier = Cached::new(inner.clone(), 8);
+    let mut verifier = Cached::new(inner.clone(), 8, "halo2_test");
 
     for sighash in [sighash, other_sighash] {
         verifier
@@ -624,7 +625,7 @@ async fn cache_does_not_reuse_a_result_across_items() {
 async fn cache_does_not_remember_failures() {
     let (bundle, sighash) = pre_nu6_2_bundle_and_sighash();
     let inner = CountingVerifier::new(false);
-    let mut verifier = Cached::new(inner.clone(), 8);
+    let mut verifier = Cached::new(inner.clone(), 8, "halo2_test");
 
     for _ in 0..3 {
         verifier
@@ -662,7 +663,7 @@ where
 async fn cache_evicts_in_insertion_order_and_stays_correct_when_full() {
     let (bundle, sighash) = pre_nu6_2_bundle_and_sighash();
     let inner = CountingVerifier::new(true);
-    let mut verifier = Cached::new(inner.clone(), 2);
+    let mut verifier = Cached::new(inner.clone(), 2, "halo2_test");
 
     let sighashes: Vec<_> = (0..3)
         .map(|i| {
@@ -704,7 +705,7 @@ async fn cache_is_shared_between_clones() {
     let item = Item::new(bundle, sighash);
 
     let inner = CountingVerifier::new(true);
-    let verifier = Cached::new(inner.clone(), 8);
+    let verifier = Cached::new(inner.clone(), 8, "halo2_test");
 
     let mut warming_clone = verifier.clone();
     verify_through(&mut warming_clone, item.clone()).await;
@@ -764,7 +765,7 @@ async fn cancelling_a_verification_does_not_populate_the_cache() {
     let item = Item::new(bundle, sighash);
 
     let hanging = PendingVerifier::new();
-    let mut verifier = Cached::new(hanging.clone(), 8);
+    let mut verifier = Cached::new(hanging.clone(), 8, "halo2_test");
 
     // Start a verification and drop it before the inner service can answer.
     let in_flight = verifier

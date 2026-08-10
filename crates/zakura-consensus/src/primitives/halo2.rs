@@ -28,14 +28,13 @@ use tower::Service;
 use tower_batch_control::{Batch, BatchControl, RequestWeight};
 use tower_fallback::Fallback;
 
-use super::spawn_fifo;
-
-mod cache;
+use super::{
+    cache::{CacheKey, Cached, CachedItem, CACHE_CAPACITY},
+    spawn_fifo,
+};
 
 #[cfg(test)]
 mod tests;
-
-use cache::Cached;
 
 /// Adjusted batch size for halo2 batches.
 ///
@@ -46,18 +45,6 @@ use cache::Cached;
 /// To compensate for larger proofs, we process the batch once there are over
 /// [`HALO2_MAX_BATCH_SIZE`] total actions among pending items in the queue.
 const HALO2_MAX_BATCH_SIZE: usize = super::MAX_BATCH_SIZE;
-
-/// The number of verified-proof keys retained per Orchard circuit era.
-///
-/// Sized to hold several blocks of history plus a full mempool, so that a transaction gossiped
-/// well before the block that mines it is still remembered. At 32-byte keys this is on the order
-/// of a megabyte per era.
-const CACHE_CAPACITY: usize = 20_000;
-
-/// A key that determines every input to one [`Item`]'s proof verification.
-///
-/// See [`Item::cache_key`] for the construction and for why completeness matters.
-type CacheKey = [u8; 32];
 
 /// The type of verification results.
 type VerifyResult = bool;
@@ -174,7 +161,9 @@ impl Item {
         }
         batch.validate(thread_rng())
     }
+}
 
+impl CachedItem for Item {
     /// Returns a key that determines every input to this item's proof verification.
     ///
     /// [`Cached`] reuses a previous `Ok` result whenever this key matches, so the key must commit
@@ -327,9 +316,17 @@ type VerifierService = Cached<BatchFallbackService>;
 /// The stack is wrapped in a [`Cached`] so that a proof gossiped into the mempool does not have
 /// to be verified again when the block that mines it arrives. Because each era builds its own
 /// verifier here, each era also gets its own cache, which is what binds a remembered result to the
-/// `vk` it was produced under.
-fn batch_verifier(vk: &'static ItemVerifyingKey) -> VerifierService {
-    Cached::new(batch_fallback_verifier(vk), CACHE_CAPACITY)
+/// `vk` it was produced under. `cache_verifier_label` names that cache in the metrics, and must be
+/// distinct per era so the eras' hit rates can be told apart.
+fn batch_verifier(
+    vk: &'static ItemVerifyingKey,
+    cache_verifier_label: &'static str,
+) -> VerifierService {
+    Cached::new(
+        batch_fallback_verifier(vk),
+        CACHE_CAPACITY,
+        cache_verifier_label,
+    )
 }
 
 /// Builds the uncached batching-and-fallback stack for `vk`.
@@ -354,7 +351,7 @@ fn batch_fallback_verifier(vk: &'static ItemVerifyingKey) -> BatchFallbackServic
 /// Note that making a `Service` call requires mutable access to the service, so you should call
 /// `.clone()` on the global handle to create a local, mutable handle.
 pub static VERIFIER_PRE_NU6_2: Lazy<VerifierService> =
-    Lazy::new(|| batch_verifier(&VERIFYING_KEY_PRE_NU6_2));
+    Lazy::new(|| batch_verifier(&VERIFYING_KEY_PRE_NU6_2, "halo2_pre_nu6_2"));
 
 /// Global batch verification context for **NU6.2-until-NU6.3** Halo2 Action proofs.
 ///
@@ -365,7 +362,7 @@ pub static VERIFIER_PRE_NU6_2: Lazy<VerifierService> =
 /// Note that making a `Service` call requires mutable access to the service, so you should call
 /// `.clone()` on the global handle to create a local, mutable handle.
 pub static VERIFIER_NU6_2: Lazy<VerifierService> =
-    Lazy::new(|| batch_verifier(&VERIFYING_KEY_NU6_2));
+    Lazy::new(|| batch_verifier(&VERIFYING_KEY_NU6_2, "halo2_nu6_2"));
 
 /// Global batch verification context for **NU6.3-onward** Halo2 Action proofs.
 ///
@@ -378,7 +375,7 @@ pub static VERIFIER_NU6_2: Lazy<VerifierService> =
 /// Note that making a `Service` call requires mutable access to the service, so you should call
 /// `.clone()` on the global handle to create a local, mutable handle.
 pub static VERIFIER_NU6_3_ONWARD: Lazy<VerifierService> =
-    Lazy::new(|| batch_verifier(&VERIFYING_KEY_NU6_3_ONWARD));
+    Lazy::new(|| batch_verifier(&VERIFYING_KEY_NU6_3_ONWARD, "halo2_nu6_3_onward"));
 
 /// Selects the lazily initialized Halo2 verifier for `network_upgrade`.
 ///
