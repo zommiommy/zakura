@@ -86,37 +86,32 @@ impl Item {
 impl CachedItem for Item {
     /// Returns a key that determines every input to this item's bundle verification.
     ///
-    /// [`Cached`] reuses a previous `Ok` result whenever this key matches, so the key must
-    /// commit to everything [`BatchValidator::check_bundle`] reads: the bundle and the sighash.
+    /// [`Cached`] reuses a previous `Ok` result whenever this key matches, so the key must commit
+    /// to everything [`BatchValidator::check_bundle`] reads: the bundle and the sighash.
     ///
     /// # Why this commits to the transaction bytes rather than the bundle
     ///
-    /// The Halo2 cache hashes its bundle's own consensus encoding, using `orchard`'s `pub`
-    /// `write_v5_bundle`. Sapling has no such encoder: `zcash_primitives`' Sapling
-    /// `write_v5_bundle` is `pub(crate)`, `sapling-crypto` has no bundle serialization at all,
-    /// and `zakura-chain`'s `ZcashSerialize` impl is for its own `sapling::ShieldedData`, not for
-    /// the `sapling_crypto::Bundle` the verifier holds. Hand-writing one would reach the bundle's
-    /// fields through getters, so an upstream field addition would be a silent omission from the
-    /// key rather than a compile error — precisely the failure this design exists to prevent.
+    /// Sapling has no usable bundle encoder. `zcash_primitives`' Sapling `write_v5_bundle` is
+    /// `pub(crate)`, `sapling-crypto` has no bundle serialization, and `zakura-chain` serializes
+    /// its own `sapling::ShieldedData`, not the `sapling_crypto::Bundle` the verifier holds.
+    /// Hand-writing one would read the bundle through getters, so an upstream field addition
+    /// would silently drop out of the key instead of failing to compile.
     ///
-    /// So this commits to [`ParseDigest`] instead. Every bundle the verifiers see is the output
-    /// of `zcash_primitives::transaction::Transaction::read` applied to exactly the bytes and
-    /// branch id that digest covers, so the digest determines the bundle **by construction**.
-    /// The argument is not "we enumerated the bundle's fields correctly", it is "the bundle is a
-    /// pure function of these inputs" — strictly stronger, and immune to upstream adding a field.
+    /// This commits to [`ParseDigest`] instead. Every bundle the verifiers see comes from
+    /// `Transaction::read` applied to exactly the bytes and branch id that digest covers, so the
+    /// digest determines the bundle by construction. That is stronger than enumerating the
+    /// bundle's fields, and survives upstream adding one.
     ///
-    /// The sighash is committed to separately rather than derived, because the shielded sighash
-    /// depends on the spent transparent outputs (their values and `scriptPubKey`s enter the
-    /// ZIP 244 transparent sig digest), which are not in the transaction bytes.
+    /// The key commits to the sighash separately rather than deriving it, because the shielded
+    /// sighash also depends on the spent transparent outputs, which are not in the transaction
+    /// bytes.
     ///
-    /// This over-commits: two transactions sharing a Sapling bundle would miss. That is
-    /// irrelevant in practice — the sighash is in the key regardless and already commits to
-    /// nearly the whole transaction, and the cache's job is to recognise the *same* transaction
-    /// arriving twice (mempool, then block), where the bytes are identical.
+    /// Two transactions sharing a Sapling bundle therefore miss. That costs nothing here: the
+    /// cache exists to recognise the same transaction arriving twice, first over gossip and then
+    /// in a block, where the bytes are identical.
     ///
-    /// The verifying keys are *not* in the key. Unlike Orchard, Sapling has one spend and one
-    /// output verifying key for all of history, from the bundled [`LocalTxProver`] parameters,
-    /// so there are no eras to separate and one cache suffices.
+    /// The verifying keys are absent. Sapling has one spend and one output verifying key for all
+    /// of history, so unlike Orchard it has no eras to separate and one cache suffices.
     fn cache_key(&self) -> CacheKey {
         // Destructured exhaustively on purpose: adding a field to `Item` is a compile error here
         // until someone decides whether it belongs in the key. `bundle` is deliberately not
