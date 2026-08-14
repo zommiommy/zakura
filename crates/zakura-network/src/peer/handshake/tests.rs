@@ -47,6 +47,44 @@ fn peer_addr(port: u16) -> PeerSocketAddr {
 }
 
 #[test]
+fn non_serving_outbound_peers_are_rejected_only_while_syncing() {
+    let outbound = ConnectedAddr::new_outbound_direct(peer_addr(8233));
+    let outbound_proxy = ConnectedAddr::new_outbound_proxy(peer_addr(9050), peer_addr(18233));
+    let inbound = ConnectedAddr::new_inbound_direct(peer_addr(18233));
+
+    assert!(outbound_peer_is_missing_required_services(
+        true,
+        &outbound,
+        PeerServices::empty(),
+    ));
+    assert!(!outbound_peer_is_missing_required_services(
+        false,
+        &outbound,
+        PeerServices::empty(),
+    ));
+    assert!(outbound_peer_is_missing_required_services(
+        true,
+        &outbound_proxy,
+        PeerServices::empty(),
+    ));
+    assert!(!outbound_peer_is_missing_required_services(
+        true,
+        &inbound,
+        PeerServices::empty(),
+    ));
+    assert!(!outbound_peer_is_missing_required_services(
+        true,
+        &ConnectedAddr::new_isolated(),
+        PeerServices::empty(),
+    ));
+    assert!(!outbound_peer_is_missing_required_services(
+        true,
+        &outbound,
+        PeerServices::NODE_NETWORK,
+    ));
+}
+
+#[test]
 fn connected_addr_labels_require_explicit_opt_in() {
     let peer = ConnectedAddr::new_outbound_direct(
         "192.0.2.1:8233".parse().expect("valid test peer address"),

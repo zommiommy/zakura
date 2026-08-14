@@ -706,6 +706,16 @@ fn should_attempt_zakura_upgrade(config: &Config, connection_info: &ConnectionIn
 ///
 /// Returns the [`VersionMessage`] sent by the remote peer, and the [`Version`] negotiated with the
 /// remote peer, inside a [`ConnectionInfo`] struct.
+fn outbound_peer_is_missing_required_services(
+    is_syncing: bool,
+    connected_addr: &ConnectedAddr,
+    remote_services: PeerServices,
+) -> bool {
+    is_syncing
+        && matches!(connected_addr, OutboundDirect { .. } | OutboundProxy { .. })
+        && !remote_services.contains(PeerServices::NODE_NETWORK)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn negotiate_version<PeerTransport>(
     peer_conn: &mut Framed<PeerTransport, Codec>,
@@ -785,6 +795,10 @@ where
         .timestamp_opt(now - now.rem_euclid(5 * 60), 0)
         .single()
         .expect("in-range number of seconds and valid nanosecond");
+
+    let is_syncing = !minimum_peer_version
+        .chain_tip()
+        .is_at_or_near_network_tip(&config.network);
 
     let (their_addr, our_services, our_listen_addr) = match connected_addr {
         // Version messages require an address, so we use
@@ -931,6 +945,27 @@ where
 
         // Disconnect if peer is using an obsolete version.
         return Err(HandshakeError::ObsoleteVersion(remote.version));
+    }
+
+    if outbound_peer_is_missing_required_services(is_syncing, connected_addr, remote.services) {
+        debug!(
+            remote_ip = %addr_label,
+            ?remote.services,
+            ?remote.user_agent,
+            "disconnecting from non-serving peer while syncing",
+        );
+
+        metrics::counter!(
+            "zcash.net.peers.missing_services",
+            "remote_ip" => addr_label,
+            "remote_services" => format!("{:?}", remote.services),
+            "user_agent" => remote.user_agent.clone(),
+        )
+        .increment(1);
+
+        return Err(HandshakeError::MissingRequiredServices {
+            services: remote.services,
+        });
     }
 
     let negotiated_version = min(constants::CURRENT_NETWORK_PROTOCOL_VERSION, remote.version);
@@ -1541,6 +1576,9 @@ where
                         HandshakeError::Io(_) => "io_error",
                         HandshakeError::Serialization(_) => "serialization",
                         HandshakeError::ObsoleteVersion(_) => "obsolete_version",
+                        HandshakeError::MissingRequiredServices { .. } => {
+                            "missing_required_services"
+                        }
                         HandshakeError::Timeout => "timeout",
                         HandshakeError::ZakuraUpgradeSelected
                         | HandshakeError::ZakuraUpgrade(_)
