@@ -35,7 +35,8 @@ pub(super) fn audit_authoritative<S: StoreAuditSnapshot>(
         source_nodes,
         tombstones,
         validation_contexts,
-        trust_anchor_changed,
+        policy_binding_changed,
+        trust_extension,
         early_violations,
     } = rows;
     let mut violations = early_violations;
@@ -134,6 +135,7 @@ pub(super) fn audit_authoritative<S: StoreAuditSnapshot>(
         metadata,
         source_nodes,
         tombstones,
-        trust_anchor_changed,
+        policy_binding_changed,
+        trust_extension,
     })
 }
